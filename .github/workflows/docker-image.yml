@@ -1,4 +1,4 @@
-name: Docker Image CI
+name: CI
 
 on:
   pull_request:
@@ -10,11 +10,40 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  docker:
+  test:
+    name: Lint, typecheck & test (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: [ "3.12", "3.13" ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Lint, typecheck and test
+        run: make check
+
+  docker:
+    name: Docker build & smoke test
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       - name: Checkout
@@ -22,6 +51,39 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+
+      # Build once and load it locally so the image is verified on every PR
+      # (including Dependabot base-image / dependency bumps) before anything is pushed.
+      - name: Build image for smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          load: true
+          tags: confluence-server-mcp:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test image
+        run: |
+          docker run --rm --entrypoint python confluence-server-mcp:ci \
+            -c "import confluence_mcp, fastmcp, httpx, lxml; print('imports ok')"
+          docker run -d --name mcp-smoke -p 8000:8000 \
+            -e CONFLUENCE_URL=https://confluence.example.com \
+            -e CONFLUENCE_TOKEN=dummy \
+            confluence-server-mcp:ci
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8000/mcp \
+              -H 'content-type: application/json' \
+              -H 'accept: application/json, text/event-stream' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' || true)
+            if [ "$code" = "200" ]; then echo "MCP initialize OK"; docker rm -f mcp-smoke; exit 0; fi
+            sleep 1
+          done
+          echo "MCP server did not respond with 200 (last: $code)"
+          docker logs mcp-smoke
+          docker rm -f mcp-smoke
+          exit 1
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
@@ -43,11 +105,13 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=semver,pattern={{major}},enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
-      - name: Build and push
+      - name: Push image
+        if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
